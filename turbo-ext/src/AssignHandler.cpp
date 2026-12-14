@@ -1379,20 +1379,53 @@ public:
 		return applyWrite(nsr, target.raw(), valueResult.raw(), assignedExprResult.isNull() ? NULL : assignedExprResult.raw(), stmt, storage, virtualAssignNodeCallback.raw(), writeContext.raw());
 	}
 
+	/* (twin findReadReceiver) the variable a value is read from through a
+	 * call, a property or clone, under further calls, properties, offsets and
+	 * ??; NULL when there is none */
+	static zval *findReadReceiver(zval *expr)
+	{
+		while (true) {
+			zval *inner;
+			bool isMemberRead = true;
+			if (ahIs(expr, PT_CLASS_ARRAY_DIM_FETCH)) {
+				inner = AH_PROP(expr, var);
+				isMemberRead = false;
+			} else if (ahIs(expr, PT_CLASS_COALESCE_EXPR)) {
+				inner = AH_PROP(expr, left);
+				isMemberRead = false;
+			} else if (ahIs(expr, PT_CLASS_METHOD_CALL)) {
+				inner = AH_PROP(expr, var);
+			} else if (ahIs(expr, PT_CLASS_NULLSAFE_METHOD_CALL)) {
+				inner = AH_PROP(expr, var);
+			} else if (ahIs(expr, PT_CLASS_PROPERTY_FETCH)) {
+				inner = AH_PROP(expr, var);
+			} else if (ahIs(expr, PT_CLASS_NULLSAFE_PROPERTY_FETCH)) {
+				inner = AH_PROP(expr, var);
+			} else if (ahIs(expr, PT_CLASS_STATIC_CALL) && ahIs(AH_PROP(expr, class), PT_CLASS_EXPR)) {
+				inner = AH_PROP(expr, class);
+			} else if (ahIs(expr, PT_CLASS_STATIC_PROPERTY_FETCH) && ahIs(AH_PROP(expr, class), PT_CLASS_EXPR)) {
+				inner = AH_PROP(expr, class);
+			} else if (ahIs(expr, PT_CLASS_CLONE_EXPR)) {
+				inner = AH_PROP(expr, expr);
+			} else {
+				return NULL;
+			}
+
+			if (ahIs(inner, PT_CLASS_VARIABLE)) {
+				// the per-member check splits only the receiver of a call or a property
+				return isMemberRead ? inner : NULL;
+			}
+			expr = inner;
+		}
+	}
+
 	/* (twin createReceiverMemberConditionalExpressionHolders) the holders tying
-	 * a value read from a call on a union receiver to each member of the
-	 * receiver, keyed by holder key; UNDEF = pending exception */
+	 * a value read from a union receiver to each member of the receiver, keyed
+	 * by holder key; UNDEF = pending exception */
 	static zv::Val createReceiverMemberConditionalExpressionHolders(zval *nsr, zval *scope, zend_string *variableName, zval *readExpr, zval *readType, bool readsIterableValue)
 	{
-		zval *receiver;
-		if (ahIs(readExpr, PT_CLASS_METHOD_CALL)) {
-			receiver = AH_PROP(readExpr, var);
-		} else if (ahIs(readExpr, PT_CLASS_STATIC_CALL) && ahIs(AH_PROP(readExpr, class), PT_CLASS_EXPR)) {
-			receiver = AH_PROP(readExpr, class);
-		} else {
-			return ahEmptyArray();
-		}
-		if (!ahIs(AH_PROP(readExpr, name), PT_CLASS_IDENTIFIER)) return ahEmptyArray();
+		zval *receiver = findReadReceiver(readExpr);
+		if (receiver == NULL) return ahEmptyArray();
 		zend_string *receiverName = ahStringVariableName(receiver);
 		if (receiverName == NULL || zend_string_equals(receiverName, variableName)) return ahEmptyArray();
 		AH_VAL(has, pt_mutating_scope_has_variable_type(Z_OBJ_P(scope), receiverName));
@@ -1412,6 +1445,10 @@ public:
 		if (readsIterableValue) {
 			AH_SET(variableType, pt_mutating_scope_get_iterable_value_type(Z_OBJ_P(scope), readType));
 		}
+		// a read through the receiver the scope tracks, such as an iteratee narrowed to
+		// non-empty, holds the union's type for every member; the intersection with
+		// variableType below keeps what it was narrowed to
+		AH_VAL(receiverScope, pt_mutating_scope_invalidate_expression(Z_OBJ_P(scope), receiver, true));
 		zv::Str receiverExprString = zv::Str::adopt(zend_string_concat2(PT_LC("$"), ZSTR_VAL(receiverName), ZSTR_LEN(receiverName)));
 		zv::Val holders = ahEmptyArray();
 		for (auto memberEntry : zv::TableRef(Z_ARRVAL_P(members.raw()))) {
@@ -1419,7 +1456,7 @@ public:
 			AH_VAL(typeExpr, newTypeExpr(member));
 			zv::Args identicalArgv{receiver, typeExpr.raw()};
 			AH_VAL(identical, pt_type_new(PT_CLASS_IDENTICAL_EXPR, 2, identicalArgv));
-			AH_VAL(memberScope, pt_mutating_scope_filter_by_value(Z_OBJ_P(scope), Z_OBJ_P(identical.raw()), true));
+			AH_VAL(memberScope, pt_mutating_scope_filter_by_value(Z_OBJ_P(receiverScope.raw()), Z_OBJ_P(identical.raw()), true));
 			AH_VAL(memberType, nsrReadScopeStateOrSyntheticType(nsr, readExpr, memberScope.raw()));
 			if (readsIterableValue) {
 				AH_SET(memberType, pt_mutating_scope_get_iterable_value_type(Z_OBJ_P(memberScope.raw()), memberType.raw()));

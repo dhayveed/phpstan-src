@@ -2669,11 +2669,13 @@ final class AssignHandler implements ExprHandler
 	}
 
 	/**
-	 * A value read from a call on a union receiver is what the call returns for the member
-	 * the receiver is: after `$value = $box->first()` on `IntBox|StringBox`, `$value` is int
-	 * wherever `$box` is IntBox. A call checked once per member of its receiver, like
-	 * `$box->take($value)`, then reads `$value` as it reads `$box->first()` written inline.
-	 * With $readsIterableValue, the variable is the value iterated from what the call returns.
+	 * A value read from a union receiver is what it reads for the member the receiver is:
+	 * after `$value = $box->first()` on `IntBox|StringBox`, `$value` is int wherever `$box`
+	 * is IntBox. A call checked once per member of its receiver, like `$box->take($value)`,
+	 * then reads `$value` as it reads `$box->first()` written inline. The value is read
+	 * through a call, a property, or `clone` on the receiver, optionally followed by
+	 * further calls, properties, offsets and `??`, like `$box->all()[0] ?? null`.
+	 * With $readsIterableValue, the variable is the value iterated from what is read.
 	 *
 	 * @return array<string, ConditionalExpressionHolder>
 	 */
@@ -2686,16 +2688,9 @@ final class AssignHandler implements ExprHandler
 		bool $readsIterableValue,
 	): array
 	{
-		if ($readExpr instanceof MethodCall) {
-			$receiver = $readExpr->var;
-		} elseif ($readExpr instanceof StaticCall && $readExpr->class instanceof Expr) {
-			$receiver = $readExpr->class;
-		} else {
-			return [];
-		}
+		$receiver = self::findReadReceiver($readExpr);
 		if (
-			!$readExpr->name instanceof Node\Identifier
-			|| !$receiver instanceof Variable
+			$receiver === null
 			|| !is_string($receiver->name)
 			|| $receiver->name === $variableName
 			|| $scope->hasVariableType($receiver->name)->no()
@@ -2714,9 +2709,13 @@ final class AssignHandler implements ExprHandler
 		}
 
 		$variableType = $readsIterableValue ? $scope->getIterableValueType($readType) : $readType;
+		// a read through the receiver the scope tracks, such as an iteratee narrowed to
+		// non-empty, holds the union's type for every member; the intersection with
+		// $variableType below keeps what it was narrowed to
+		$receiverScope = $scope->invalidateExpression($receiver, true);
 		$holders = [];
 		foreach ($members as $member) {
-			$memberScope = $scope->filterByTruthyValue(new Expr\BinaryOp\Identical($receiver, new TypeExpr($member)));
+			$memberScope = $receiverScope->filterByTruthyValue(new Expr\BinaryOp\Identical($receiver, new TypeExpr($member)));
 			$memberType = $nodeScopeResolver->readScopeStateOrSyntheticType($readExpr, $memberScope);
 			if ($readsIterableValue) {
 				$memberType = $memberScope->getIterableValueType($memberType);
@@ -2735,6 +2734,36 @@ final class AssignHandler implements ExprHandler
 		}
 
 		return $holders;
+	}
+
+	private static function findReadReceiver(Expr $expr): ?Variable
+	{
+		while (true) {
+			if ($expr instanceof ArrayDimFetch) {
+				$inner = $expr->var;
+			} elseif ($expr instanceof Expr\BinaryOp\Coalesce) {
+				$inner = $expr->left;
+			} elseif (
+				$expr instanceof MethodCall
+				|| $expr instanceof NullsafeMethodCall
+				|| $expr instanceof PropertyFetch
+				|| $expr instanceof Expr\NullsafePropertyFetch
+			) {
+				$inner = $expr->var;
+			} elseif (($expr instanceof StaticCall || $expr instanceof StaticPropertyFetch) && $expr->class instanceof Expr) {
+				$inner = $expr->class;
+			} elseif ($expr instanceof Expr\Clone_) {
+				$inner = $expr->expr;
+			} else {
+				return null;
+			}
+
+			if ($inner instanceof Variable) {
+				// the per-member check splits only the receiver of a call or a property
+				return $expr instanceof ArrayDimFetch || $expr instanceof Expr\BinaryOp\Coalesce ? null : $inner;
+			}
+			$expr = $inner;
+		}
 	}
 
 	/**
