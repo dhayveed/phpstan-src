@@ -3267,8 +3267,7 @@ final class AssignHandler implements ExprHandler
 		// the argument was walked as part of the key
 		$arrayType = $nodeScopeResolver->readStoredResult($args[0]->value, $storage)->getTypeOnScope($scope, $scope->nativeTypesPromoted);
 
-		return $arrayType->isArray()->yes()
-			&& $arrayType->isIterableAtLeastOnce()->yes()
+		return $arrayType->isIterableAtLeastOnce()->yes()
 			&& ($call === $dim || $arrayType->isList()->yes());
 	}
 
